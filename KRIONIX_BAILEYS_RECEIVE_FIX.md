@@ -2,6 +2,14 @@
 
 Base: `krionix/calling-2.3.7` (imagen `2.3.7-meta.5-rc1`, que usaba Baileys `7.0.0-rc.9`).
 
+Imagen (Docker Hub, linux/amd64), tag git `2.3.7-meta.6-rc1` → `7bf0e711`:
+
+```
+docker.io/c4rlosmor4n/evolution-api:2.3.7-meta.6-rc1@sha256:fac000c25de9bcda2bbfe0b99f2a42e8a4b8614114c28d73191bed1deb9fbf78
+```
+
+Incluye todo lo de `2.3.7-meta.5-rc1` (Meta, llamadas, rotación de token) más estas correcciones.
+
 ## Síntoma
 
 La instancia aparece `open` y envía sin problema, pero no emite `messages.upsert`, o lo hace con horas de
