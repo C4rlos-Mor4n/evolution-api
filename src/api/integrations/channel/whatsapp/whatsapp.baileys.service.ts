@@ -252,6 +252,9 @@ export class BaileysStartupService extends ChannelStartupService {
   private logBaileys = this.configService.get<Log>('LOG').BAILEYS;
   private eventProcessingQueue: Promise<void> = Promise.resolve();
 
+  private readonly PROFILE_PICTURE_TIMEOUT_MS = 5000;
+  private readonly profilePictureCache = new NodeCache({ stdTTL: 10 * 60, useClones: false });
+
   // Cache TTL constants (in seconds)
   private readonly MESSAGE_CACHE_TTL_SECONDS = 5 * 60; // 5 minutes - avoid duplicate message processing
   private readonly UPDATE_CACHE_TTL_SECONDS = 30 * 60; // 30 minutes - avoid duplicate status updates
@@ -2172,13 +2175,25 @@ export class BaileysStartupService extends ChannelStartupService {
   public async profilePicture(number: string) {
     const jid = createJid(number);
 
-    try {
-      const profilePictureUrl = await this.client.profilePictureUrl(jid, 'image');
-
-      return { wuid: jid, profilePictureUrl };
-    } catch {
-      return { wuid: jid, profilePictureUrl: null };
+    // messages.upsert awaits this for every received message inside the serial
+    // eventProcessingQueue. Without a short timeout, a profile-picture IQ the server never
+    // answers blocks the whole instance for Baileys' 60s default query timeout.
+    const cached = this.profilePictureCache.get<string | null>(jid);
+    if (cached !== undefined) {
+      return { wuid: jid, profilePictureUrl: cached };
     }
+
+    let profilePictureUrl: string | null = null;
+    try {
+      profilePictureUrl = (await this.client.profilePictureUrl(jid, 'image', this.PROFILE_PICTURE_TIMEOUT_MS)) ?? null;
+    } catch {
+      profilePictureUrl = null;
+    }
+
+    // Failures are cached too, so a contact whose lookup times out is not retried on every message.
+    this.profilePictureCache.set(jid, profilePictureUrl);
+
+    return { wuid: jid, profilePictureUrl };
   }
 
   public async getStatus(number: string) {
@@ -4225,6 +4240,7 @@ export class BaileysStartupService extends ChannelStartupService {
       }
 
       await this.client.updateProfilePicture(this.instance.wuid, pic);
+      this.profilePictureCache.del(createJid(this.instance.wuid));
 
       this.reloadConnection();
 
@@ -4237,6 +4253,7 @@ export class BaileysStartupService extends ChannelStartupService {
   public async removeProfilePicture() {
     try {
       await this.client.removeProfilePicture(this.instance.wuid);
+      this.profilePictureCache.del(createJid(this.instance.wuid));
 
       this.reloadConnection();
 
@@ -4518,6 +4535,7 @@ export class BaileysStartupService extends ChannelStartupService {
         throw new BadRequestException('"profilePicture" must be a url or a base64');
       }
       await this.client.updateProfilePicture(picture.groupJid, pic);
+      this.profilePictureCache.del(createJid(picture.groupJid));
 
       return { update: 'success' };
     } catch (error) {

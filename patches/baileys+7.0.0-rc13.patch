@@ -1,0 +1,84 @@
+diff --git a/node_modules/baileys/lib/Socket/chats.js b/node_modules/baileys/lib/Socket/chats.js
+index 9a7947f..5058be7 100644
+--- a/node_modules/baileys/lib/Socket/chats.js
++++ b/node_modules/baileys/lib/Socket/chats.js
+@@ -555,7 +555,9 @@ export const makeChatsSocket = (config) => {
+         const me = authState.creds.me;
+         const isSelf = me && (normalizedJid === jidNormalizedUser(me.id) || (me.lid && normalizedJid === jidNormalizedUser(me.lid)));
+         let content = baseContent;
+-        if (serverProps.profilePicPrivacyToken && isUserJid && !isSelf) {
++        // [krionix] The server sometimes never answers w:profile:picture IQs carrying <tctoken>,
++        // which makes every lookup wait for the 60s query timeout. Opt-in only (rc.9 behaviour).
++        if (process.env.BAILEYS_PROFILE_PIC_TCTOKEN === 'true' && serverProps.profilePicPrivacyToken && isUserJid && !isSelf) {
+             content = await buildTcTokenFromJid({
+                 authState,
+                 jid: normalizedJid,
+diff --git a/node_modules/baileys/lib/Socket/socket.js b/node_modules/baileys/lib/Socket/socket.js
+index 6357f9e..24bc49d 100644
+--- a/node_modules/baileys/lib/Socket/socket.js
++++ b/node_modules/baileys/lib/Socket/socket.js
+@@ -799,13 +799,54 @@ export const makeSocket = (config) => {
+     ws.on('CB:ib,,downgrade_webclient', () => {
+         void end(new Boom('Multi-device beta not joined', { statusCode: DisconnectReason.multideviceMismatch }));
+     });
+-    ws.on('CB:ib,,offline_preview', async (node) => {
+-        logger.info('offline preview received', JSON.stringify(node));
++    // [krionix] The server delivers offline items in batches of `count` and waits for the
++    // next <offline_batch> request. Upstream only asks once, so devices with more than 100
++    // pending items never finish the offline sync (WhiskeySockets/Baileys#2810).
++    // Request another batch after a short quiet period until <ib><offline> arrives.
++    const OFFLINE_BATCH_IDLE_MS = Number(process.env.BAILEYS_OFFLINE_BATCH_IDLE_MS) || 3000;
++    const OFFLINE_BATCH_MAX_REQUESTS = Number(process.env.BAILEYS_OFFLINE_BATCH_MAX_REQUESTS) || 200;
++    let offlineBatchRequests = 0;
++    let offlineBatchTimer;
++    let offlineSyncDone = false;
++    const requestOfflineBatch = async () => {
++        offlineBatchRequests++;
+         await sendNode({
+             tag: 'ib',
+             attrs: {},
+             content: [{ tag: 'offline_batch', attrs: { count: '100' } }]
+         });
++    };
++    const stopOfflineBatching = () => {
++        offlineSyncDone = true;
++        clearTimeout(offlineBatchTimer);
++    };
++    const armOfflineBatchTimer = () => {
++        if (offlineSyncDone) {
++            return;
++        }
++        clearTimeout(offlineBatchTimer);
++        offlineBatchTimer = setTimeout(() => {
++            if (offlineSyncDone || !ws.isOpen || offlineBatchRequests >= OFFLINE_BATCH_MAX_REQUESTS) {
++                return;
++            }
++            logger.info({ offlineBatchRequests }, 'offline sync idle, requesting next offline batch');
++            requestOfflineBatch()
++                .then(armOfflineBatchTimer)
++                .catch(err => logger.warn({ err }, 'failed to request next offline batch'));
++        }, OFFLINE_BATCH_IDLE_MS);
++    };
++    for (const tag of ['message', 'receipt', 'notification', 'call']) {
++        ws.on(`CB:${tag}`, (node) => {
++            if (node?.attrs?.offline) {
++                armOfflineBatchTimer();
++            }
++        });
++    }
++    ws.on('close', stopOfflineBatching);
++    ws.on('CB:ib,,offline_preview', async (node) => {
++        logger.info('offline preview received', JSON.stringify(node));
++        await requestOfflineBatch();
++        armOfflineBatchTimer();
+     });
+     ws.on('CB:ib,,edge_routing', (node) => {
+         const edgeRoutingNode = getBinaryNodeChild(node, 'edge_routing');
+@@ -827,6 +868,7 @@ export const makeSocket = (config) => {
+     });
+     // called when all offline notifs are handled
+     ws.on('CB:ib,,offline', (node) => {
++        stopOfflineBatching();
+         const child = getBinaryNodeChild(node, 'offline');
+         const offlineNotifs = +(child?.attrs.count || 0);
+         logger.info(`handled ${offlineNotifs} offline messages/notifications`);
