@@ -26,7 +26,14 @@ function buildService(knownIds: string[] = KNOWN_IDS) {
   svc.prismaRepository = {
     message: {
       findFirst: async ({ where }: any) =>
-        knownIds.includes(where.key.equals) ? { id: `db-${where.key.equals}`, webhookUrl: null } : null,
+        knownIds.includes(where.key.equals)
+          ? {
+              id: `db-${where.key.equals}`,
+              webhookUrl: null,
+              // stored messages always carry their key (statuses without recipient ids fall back to it)
+              key: { id: where.key.equals, remoteJid: '593999999999@s.whatsapp.net' },
+            }
+          : null,
     },
     messageUpdate: { create: async ({ data }: any) => updates.push(data) },
   };

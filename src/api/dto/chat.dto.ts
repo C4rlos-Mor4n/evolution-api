@@ -68,6 +68,8 @@ class Key {
 }
 export class ReadMessageDto {
   readMessages: Key[];
+  // Cloud API only: also show the "typing…" indicator to the user
+  typingIndicator?: boolean;
 }
 
 export class LastMessage {

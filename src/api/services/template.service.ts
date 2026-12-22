@@ -29,13 +29,63 @@ export class TemplateService {
     this.businessId = getInstance.businessId;
     this.token = getInstance.token;
 
-    const response = await this.requestTemplate({}, 'GET');
+    return await this.fetchAllTemplates();
+  }
 
-    if (!response) {
-      throw new Error('Error to create template');
+  // Meta pages message_templates (25 per page by default). Follow paging.cursors.after until the last page
+  // and return the same flat array as before. Any Meta error or a page limit hit fails the whole request:
+  // never a partial list or undefined.
+  private static readonly TEMPLATE_PAGE_SIZE = 100;
+  private static readonly TEMPLATE_MAX_PAGES = 50;
+
+  private async fetchAllTemplates() {
+    const templates: any[] = [];
+    let after: string | undefined;
+
+    for (let page = 0; page < TemplateService.TEMPLATE_MAX_PAGES; page++) {
+      const response = await this.requestTemplatePage(after);
+
+      if (!response || response.error || !Array.isArray(response.data)) {
+        const metaError = new Error(response?.error?.message || 'Invalid response from WhatsApp API');
+        (metaError as any).template = response?.error ?? { message: 'Invalid response from WhatsApp API' };
+        throw metaError;
+      }
+
+      templates.push(...response.data);
+
+      const next = response.paging?.cursors?.after;
+      if (!response.paging?.next || !next || next === after) {
+        return templates;
+      }
+      after = next;
     }
 
-    return response.data;
+    const limitError = new Error('Too many template pages');
+    (limitError as any).template = {
+      message: `More than ${TemplateService.TEMPLATE_MAX_PAGES * TemplateService.TEMPLATE_PAGE_SIZE} templates`,
+    };
+    throw limitError;
+  }
+
+  private async requestTemplatePage(after?: string) {
+    const { URL, VERSION } = this.configService.get<WaBusiness>('WA_BUSINESS');
+    const urlServer = `${URL}/${VERSION}/${this.businessId}/message_templates`;
+    const headers = { 'Content-Type': 'application/json', Authorization: `Bearer ${this.token}` };
+    const params: Record<string, string | number> = { limit: TemplateService.TEMPLATE_PAGE_SIZE };
+    if (after) params.after = after;
+
+    try {
+      const result = await axios.get(urlServer, { headers, params });
+      return result.data;
+    } catch (e) {
+      this.logger.error(
+        'WhatsApp API request error: ' + (e.response?.data ? JSON.stringify(e.response?.data) : e.message),
+      );
+      if (e.response?.data) {
+        return e.response.data;
+      }
+      throw new Error(`Connection error: ${e.message}`);
+    }
   }
 
   public async create(instance: InstanceDto, data: TemplateDto) {

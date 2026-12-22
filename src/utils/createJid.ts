@@ -43,6 +43,11 @@ export function createJid(number: string): string {
     return number;
   }
 
+  // Cloud API business-scoped user id (US.1234…@bsuid): letters and the period are part of the id
+  if (number.endsWith('@bsuid')) {
+    return number;
+  }
+
   number = number
     ?.replace(/\s/g, '')
     .replace(/\+/g, '')

@@ -33,6 +33,8 @@ import FormData from 'form-data';
 import mimeTypes from 'mime-types';
 import { join } from 'path';
 
+import { bsuidJid, parseBsuid } from './meta.bsuid';
+
 export class BusinessStartupService extends ChannelStartupService {
   constructor(
     public readonly configService: ConfigService,
@@ -149,6 +151,33 @@ export class BusinessStartupService extends ChannelStartupService {
 
   private normalizePhoneNumber(value: unknown) {
     return typeof value === 'string' || typeof value === 'number' ? String(value).replace(/\D/g, '') : '';
+  }
+
+  private bsuidEnabled() {
+    return this.configService.get<WaBusiness>('WA_BUSINESS')?.BSUID_ENABLED === true;
+  }
+
+  // Meta addressing for an outbound message: a BSUID (with or without @bsuid) goes untouched in
+  // `recipient`, anything else is a phone number in `to` (unchanged behaviour).
+  private metaDestination(number: string): { to: string } | { recipient: string } {
+    const bsuid = parseBsuid(number);
+    return bsuid ? { recipient: bsuid } : { to: number.replace(/\D/g, '') };
+  }
+
+  private outboundRemoteJid(number: string) {
+    const bsuid = parseBsuid(number);
+    return bsuid ? bsuidJid(bsuid) : createJid(number);
+  }
+
+  // Identity fields Meta sends next to (or instead of) the phone number. Added to webhooks only: they are
+  // not columns of the Message table.
+  private inboundIdentity(message: any, contact: any) {
+    const fromUserId = message?.from_user_id ?? contact?.user_id;
+    const username = contact?.profile?.username;
+    return {
+      ...(fromUserId ? { fromUserId: String(fromUserId) } : {}),
+      ...(username ? { username: String(username) } : {}),
+    };
   }
 
   // Statuses are delivery receipts for messages we sent, unless the recipient is our own number
@@ -322,44 +351,49 @@ export class BusinessStartupService extends ChannelStartupService {
       let result =
         'BEGIN:VCARD\n' +
         'VERSION:3.0\n' +
-        `N:${contact.name.formatted_name}\n` +
-        `FN:${contact.name.formatted_name}\n`;
+        `N:${contact?.name?.formatted_name ?? ''}\n` +
+        `FN:${contact?.name?.formatted_name ?? ''}\n`;
 
-      if (contact.org) {
+      if (contact?.org) {
         result += `ORG:${contact.org.company};\n`;
       }
 
-      if (contact.emails) {
+      if (contact?.emails?.[0]) {
         result += `EMAIL:${contact.emails[0].email}\n`;
       }
 
-      if (contact.urls) {
+      if (contact?.urls?.[0]) {
         result += `URL:${contact.urls[0].url}\n`;
       }
 
-      if (!contact.phones[0]?.wa_id) {
-        contact.phones[0].wa_id = createJid(contact.phones[0].phone);
+      // A shared contact may come without "phones" (only name/email/url): keep the card, skip the TEL line
+      const phone = contact?.phones?.[0];
+      if (phone && (phone.phone || phone.wa_id)) {
+        if (!phone.wa_id) {
+          phone.wa_id = createJid(phone.phone);
+        }
+
+        result += `item1.TEL;waid=${phone.wa_id}:${phone.phone ?? phone.wa_id}\n` + 'item1.X-ABLabel:Celular\n';
       }
 
-      result +=
-        `item1.TEL;waid=${contact.phones[0]?.wa_id}:${contact.phones[0].phone}\n` +
-        'item1.X-ABLabel:Celular\n' +
-        'END:VCARD';
+      result += 'END:VCARD';
 
       return result;
     };
 
-    if (message.contacts.length === 1) {
+    const contacts: any[] = Array.isArray(message.contacts) ? message.contacts : [];
+
+    if (contacts.length === 1) {
       content.contactMessage = {
-        displayName: message.contacts[0].name.formatted_name,
-        vcard: vcard(message.contacts[0]),
+        displayName: contacts[0]?.name?.formatted_name,
+        vcard: vcard(contacts[0]),
       };
     } else {
       content.contactsArrayMessage = {
-        displayName: `${message.length} contacts`,
-        contacts: message.map((contact) => {
+        displayName: `${contacts.length} contacts`,
+        contacts: contacts.map((contact) => {
           return {
-            displayName: contact.name.formatted_name,
+            displayName: contact?.name?.formatted_name,
             vcard: vcard(contact),
           };
         }),
@@ -418,10 +452,26 @@ export class BusinessStartupService extends ChannelStartupService {
 
       if (received.messages) {
         const message = received.messages[0]; // Añadir esta línea para definir message
+        const identity = this.inboundIdentity(message, incomingContact);
+
+        let remoteJid: string;
+        const bsuid = parseBsuid(identity.fromUserId);
+        if (message.from) {
+          remoteJid = createJid(String(message.from));
+        } else if (bsuid && this.bsuidEnabled()) {
+          remoteJid = bsuidJid(bsuid);
+        } else {
+          // User without a shared phone number (BSUID) while WA_BUSINESS_BSUID_ENABLED is off: skip it, but
+          // leave a countable trace (message id and type only, no identifiers or content).
+          this.logger.warn(
+            `Cloud API message without phone number skipped (WA_BUSINESS_BSUID_ENABLED=false): id=${message.id} type=${message.type}`,
+          );
+          return;
+        }
 
         const key = {
           id: message.id,
-          remoteJid: createJid(message.from),
+          remoteJid,
           fromMe: message.from === received.metadata.phone_number_id,
         };
 
@@ -434,6 +484,16 @@ export class BusinessStartupService extends ChannelStartupService {
               stickerMessage: message.sticker || {},
             },
             messageType: 'stickerMessage',
+            messageTimestamp: parseInt(message.timestamp) as number,
+            source: 'unknown',
+            instanceId: this.instanceId,
+          };
+        } else if (message.type === 'unsupported' || message.type === 'order') {
+          messageRaw = {
+            key,
+            pushName,
+            message: { unsupportedMessage: { type: message.type } },
+            messageType: 'unsupportedMessage',
             messageTimestamp: parseInt(message.timestamp) as number,
             source: 'unknown',
             instanceId: this.instanceId,
@@ -695,7 +755,7 @@ export class BusinessStartupService extends ChannelStartupService {
 
         sendTelemetry(`received.message.${messageRaw.messageType ?? 'unknown'}`);
 
-        this.sendDataWebhook(Events.MESSAGES_UPSERT, messageRaw);
+        this.sendDataWebhook(Events.MESSAGES_UPSERT, { ...messageRaw, ...identity });
 
         await chatbotController.emit({
           instance: { instanceName: this.instance.name, instanceId: this.instanceId },
@@ -773,12 +833,20 @@ export class BusinessStartupService extends ChannelStartupService {
       if (received.statuses) {
         for await (const item of received.statuses) {
           try {
+            // Attribute the status only from the status itself (recipient_id, else recipient_user_id). Never
+            // from this.phoneNumber: it is shared by concurrent webhooks and belongs to another contact.
+            const recipientUserId = item?.recipient_user_id ? String(item.recipient_user_id) : undefined;
             const key = {
               id: item.id,
-              remoteJid: item?.recipient_id ? createJid(item.recipient_id) : this.phoneNumber,
+              remoteJid: item?.recipient_id
+                ? createJid(String(item.recipient_id))
+                : recipientUserId
+                  ? bsuidJid(recipientUserId)
+                  : undefined,
               fromMe: this.isCloudApiStatusFromMe(item, received),
             };
-            if (settings?.groups_ignore && key.remoteJid.includes('@g.us')) {
+            const identity = recipientUserId ? { recipientUserId } : {};
+            if (settings?.groups_ignore && key.remoteJid?.includes('@g.us')) {
               continue;
             }
             if (key.remoteJid !== 'status@broadcast' && !key?.remoteJid?.match(/(:\d+)/)) {
@@ -804,9 +872,15 @@ export class BusinessStartupService extends ChannelStartupService {
                     status: String(item.status).toUpperCase(),
                     instanceId: this.instanceId,
                     ...(Array.isArray(item.errors) && item.errors.length > 0 ? { errors: item.errors } : {}),
+                    ...identity,
                   });
                 }
                 continue;
+              }
+
+              // Without recipient ids, use the chat of the stored message (real data, nothing invented)
+              if (!key.remoteJid) {
+                key.remoteJid = (findMessage as any)?.key?.remoteJid;
               }
 
               if (item.message === null && item.status === undefined) {
@@ -822,9 +896,11 @@ export class BusinessStartupService extends ChannelStartupService {
                   instanceId: this.instanceId,
                 };
 
-                await this.prismaRepository.messageUpdate.create({
-                  data: message,
-                });
+                if (message.remoteJid) {
+                  await this.prismaRepository.messageUpdate.create({
+                    data: message,
+                  });
+                }
 
                 if (this.configService.get<Chatwoot>('CHATWOOT').ENABLED && this.localChatwoot?.enabled) {
                   this.chatwootService.eventWhatsapp(
@@ -852,11 +928,14 @@ export class BusinessStartupService extends ChannelStartupService {
                 this.logger.warn(['Cloud API status with errors', key.id, item.status, JSON.stringify(errors)]);
               }
 
-              this.sendDataWebhook(Events.MESSAGES_UPDATE, errors ? { ...message, errors } : message);
+              this.sendDataWebhook(Events.MESSAGES_UPDATE, { ...message, ...(errors ? { errors } : {}), ...identity });
 
-              await this.prismaRepository.messageUpdate.create({
-                data: message,
-              });
+              // MessageUpdate.remoteJid is required: without any chat to attribute it to, emit only
+              if (message.remoteJid) {
+                await this.prismaRepository.messageUpdate.create({
+                  data: message,
+                });
+              }
 
               if (findMessage.webhookUrl) {
                 await axios.post(findMessage.webhookUrl, message);
@@ -869,7 +948,9 @@ export class BusinessStartupService extends ChannelStartupService {
         }
       }
     } catch (error) {
-      this.logger.error(error);
+      // One message must never take the rest of the batch down; log type and id only (no phone, no content)
+      const failed = received?.messages?.[0];
+      this.logger.error(['Error processing Cloud API message', failed?.id, failed?.type, error?.message]);
     }
   }
 
@@ -967,6 +1048,9 @@ export class BusinessStartupService extends ChannelStartupService {
         'interactive',
         'button',
         'reaction',
+        // forwarded as unsupportedMessage so the client knows something arrived
+        'unsupported',
+        'order',
       ];
 
       // Meta can batch several messages in one change: process each one (2.3.7 only read messages[0]),
@@ -980,18 +1064,27 @@ export class BusinessStartupService extends ChannelStartupService {
             continue;
           }
 
-          const contact = content.contacts?.find((item: any) => item?.wa_id === message.from);
-
-          await this.messageHandle(
-            {
-              ...content,
-              messages: [message],
-              contacts: contact ? [contact] : [],
-              statuses: undefined,
-            },
-            database,
-            settings,
+          // Match the contact by phone, or by BSUID when Meta omits the phone (never undefined === undefined)
+          const contact = content.contacts?.find((item: any) =>
+            message.from
+              ? item?.wa_id === message.from
+              : !!message.from_user_id && item?.user_id === message.from_user_id,
           );
+
+          try {
+            await this.messageHandle(
+              {
+                ...content,
+                messages: [message],
+                contacts: contact ? [contact] : [],
+                statuses: undefined,
+              },
+              database,
+              settings,
+            );
+          } catch (error) {
+            this.logger.error(['Error processing Cloud API message', message?.id, message?.type, error?.message]);
+          }
         }
       }
 
@@ -1033,13 +1126,14 @@ export class BusinessStartupService extends ChannelStartupService {
       }
 
       let content: any;
+      const destination = this.metaDestination(number);
       const messageSent = await (async () => {
         if (message['reactionMessage']) {
           content = {
             messaging_product: 'whatsapp',
             recipient_type: 'individual',
             type: 'reaction',
-            to: number.replace(/\D/g, ''),
+            ...destination,
             reaction: {
               message_id: message['reactionMessage']['key']['id'],
               emoji: message['reactionMessage']['text'],
@@ -1053,7 +1147,7 @@ export class BusinessStartupService extends ChannelStartupService {
             messaging_product: 'whatsapp',
             recipient_type: 'individual',
             type: 'location',
-            to: number.replace(/\D/g, ''),
+            ...destination,
             location: {
               longitude: message['locationMessage']['degreesLongitude'],
               latitude: message['locationMessage']['degreesLatitude'],
@@ -1069,7 +1163,7 @@ export class BusinessStartupService extends ChannelStartupService {
             messaging_product: 'whatsapp',
             recipient_type: 'individual',
             type: 'contacts',
-            to: number.replace(/\D/g, ''),
+            ...destination,
             contacts: message['contacts'],
           };
           quoted ? (content.context = { message_id: quoted.id }) : content;
@@ -1081,7 +1175,7 @@ export class BusinessStartupService extends ChannelStartupService {
             messaging_product: 'whatsapp',
             recipient_type: 'individual',
             type: 'text',
-            to: number.replace(/\D/g, ''),
+            ...destination,
             text: {
               body: message['conversation'],
               preview_url: Boolean(options?.linkPreview),
@@ -1097,7 +1191,7 @@ export class BusinessStartupService extends ChannelStartupService {
             messaging_product: 'whatsapp',
             recipient_type: 'individual',
             type: message['mediaType'],
-            to: number.replace(/\D/g, ''),
+            ...destination,
             [message['mediaType']]: {
               [message['type']]: message['id'],
               ...(message['mediaType'] !== 'audio' &&
@@ -1115,7 +1209,7 @@ export class BusinessStartupService extends ChannelStartupService {
             messaging_product: 'whatsapp',
             recipient_type: 'individual',
             type: 'audio',
-            to: number.replace(/\D/g, ''),
+            ...destination,
             audio: {
               [message['type']]: message['id'],
             },
@@ -1131,7 +1225,7 @@ export class BusinessStartupService extends ChannelStartupService {
             content = {
               messaging_product: 'whatsapp',
               recipient_type: 'individual',
-              to: number.replace(/\D/g, ''),
+              ...destination,
               type: 'interactive',
               interactive: {
                 type: 'cta_url',
@@ -1158,7 +1252,7 @@ export class BusinessStartupService extends ChannelStartupService {
           content = {
             messaging_product: 'whatsapp',
             recipient_type: 'individual',
-            to: number.replace(/\D/g, ''),
+            ...destination,
             type: 'interactive',
             interactive: {
               type: 'button',
@@ -1182,7 +1276,7 @@ export class BusinessStartupService extends ChannelStartupService {
           content = {
             messaging_product: 'whatsapp',
             recipient_type: 'individual',
-            to: number.replace(/\D/g, ''),
+            ...destination,
             type: 'interactive',
             interactive: {
               type: 'list',
@@ -1217,7 +1311,7 @@ export class BusinessStartupService extends ChannelStartupService {
           content = {
             messaging_product: 'whatsapp',
             recipient_type: 'individual',
-            to: number.replace(/\D/g, ''),
+            ...destination,
             type: 'template',
             template: {
               name: message['template']['name'],
@@ -1239,7 +1333,7 @@ export class BusinessStartupService extends ChannelStartupService {
       }
 
       const messageRaw: any = {
-        key: { fromMe: true, id: messageSent?.messages[0]?.id, remoteJid: createJid(number) },
+        key: { fromMe: true, id: messageSent?.messages[0]?.id, remoteJid: this.outboundRemoteJid(number) },
         message: this.convertMessageToRaw(message, content),
         messageType: this.renderMessageType(content.type),
         messageTimestamp: (messageSent?.messages[0]?.timestamp as number) || Math.round(new Date().getTime() / 1000),
@@ -1967,6 +2061,8 @@ export class BusinessStartupService extends ChannelStartupService {
           messaging_product: 'whatsapp',
           status: 'read',
           message_id: messageId,
+          // optional: also show "typing…" to the user (Meta clears it on reply or after ~25 s)
+          ...(data.typingIndicator === true ? { typing_indicator: { type: 'text' } } : {}),
         };
 
         const result = await this.post(content, 'messages');

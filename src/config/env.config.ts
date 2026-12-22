@@ -196,6 +196,7 @@ export type WaBusiness = {
   LANGUAGE: string;
   APP_SECRETS: string[];
   SIGNATURE_MODE: WaBusinessSignatureMode;
+  BSUID_ENABLED: boolean;
 };
 
 export type EventsWebhook = {
@@ -745,6 +746,9 @@ export class ConfigService {
           : process.env.WA_BUSINESS_APP_SECRET
             ? 'log'
             : 'off') as WaBusinessSignatureMode,
+        // Business-scoped user IDs: deliver messages from users whose phone number Meta does not share
+        // as remoteJid "<BSUID>@bsuid". Off by default: those messages are skipped with a warning.
+        BSUID_ENABLED: process.env.WA_BUSINESS_BSUID_ENABLED === 'true',
       },
       LOG: {
         LEVEL:

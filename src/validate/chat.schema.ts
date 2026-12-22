@@ -59,6 +59,7 @@ export const readMessageSchema: JSONSchema7 = {
         ...isNotEmpty('id', 'remoteJid'),
       },
     },
+    typingIndicator: { type: 'boolean', enum: [true, false] },
   },
   required: ['readMessages'],
 };
