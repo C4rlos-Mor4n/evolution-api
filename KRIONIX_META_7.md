@@ -1,6 +1,12 @@
 # Krionix 2.3.7-meta.7: fixes for the Meta Cloud API channel
 
 Base: `krionix/calling-2.3.7` (`2.3.7-meta.6-rc1`). Branch `krionix/meta-fixes-2.3.7`.
+
+Image (Docker Hub, linux/amd64), git tag `2.3.7-meta.7-rc1` → `82aa6b83`:
+
+```
+docker.io/c4rlosmor4n/evolution-api:2.3.7-meta.7-rc1@sha256:588fa1256bd38134e96609464657358bd9b6cee3b2c25ed24367cb3ad246caa7
+```
 Only the Meta channel (`WHATSAPP-BUSINESS`) changes. **Nothing that already exists changes: no field, route or event is removed
 or renamed.** Everything here is additive.
 
